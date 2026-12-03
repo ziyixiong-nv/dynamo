@@ -999,7 +999,7 @@ mod tests {
                         lora_name: None,
                         cache_namespace: None,
                         block_mm_infos: None,
-                        is_eagle: None,
+                        lookahead_tokens: None,
                         group_idx: Some(group),
                         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
                         kv_cache_spec_sliding_window: None,
