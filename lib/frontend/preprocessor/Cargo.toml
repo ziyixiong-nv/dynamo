@@ -115,7 +115,7 @@ ndarray = { version = "0.16" }
 # Metadata-only image planners for the families in mm_routing/dmm.rs; routing
 # needs no parallel pixel processing. Pinned exactly: image token counts can
 # change between releases, so re-check a bump against transformers.
-dynamo-multimodal = { git = "https://github.com/milesial/frontend-crates", rev = "61b601092b2ef8e8db8ba96fee7be43e14e4bb45", default-features = false, optional = true }
+dynamo-multimodal = { git = "https://github.com/milesial/frontend-crates", rev = "1567f5432b43d5565e4b826efac98f96cf41ec40", default-features = false, optional = true }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }

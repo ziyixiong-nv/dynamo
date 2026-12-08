@@ -2798,8 +2798,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.39"
-source = "git+https://github.com/milesial/frontend-crates?rev=61b601092b2ef8e8db8ba96fee7be43e14e4bb45#61b601092b2ef8e8db8ba96fee7be43e14e4bb45"
+version = "0.2.41"
+source = "git+https://github.com/milesial/frontend-crates?rev=1567f5432b43d5565e4b826efac98f96cf41ec40#1567f5432b43d5565e4b826efac98f96cf41ec40"
 dependencies = [
  "blake3",
  "gif",
