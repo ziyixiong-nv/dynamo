@@ -1171,6 +1171,9 @@ struct TrackedMmRoutingReplacement {
     target_tokens: Vec<TokenIdType>,
     worker_tokens: Vec<TokenIdType>,
     routing_tokens: Vec<TokenIdType>,
+    /// An image split into several placeholder runs: blocks that hold it hash
+    /// as the worker normalizes them.
+    mirror_worker_runs: bool,
 }
 
 /// Modality-aware routing payload accumulated in original message order.
@@ -1244,6 +1247,8 @@ fn routing_bos_to_prepend(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoutingImagePromptLayout {
     RepeatedPad,
+    /// Each image expands as its planner says; only the tracked path builds it.
+    PlannerExpansion,
     WrappedRepeatedPad {
         image_start: TokenIdType,
         image_end: TokenIdType,
@@ -1281,10 +1286,15 @@ fn routing_image_dimension_policy(
     frontend_decoding: bool,
     prompt_layout: Option<RoutingImagePromptLayout>,
 ) -> RoutingImageDimensionPolicy {
-    if runtime_has_vllm_generate_capability(runtime_config)
-        && !frontend_decoding
-        && matches!(prompt_layout, Some(RoutingImagePromptLayout::KimiK3 { .. }))
-    {
+    let rotated = match prompt_layout {
+        Some(RoutingImagePromptLayout::KimiK3 { .. }) => {
+            runtime_has_vllm_generate_capability(runtime_config)
+        }
+        // vLLM and SGLang load these images with their EXIF orientation applied.
+        Some(RoutingImagePromptLayout::PlannerExpansion) => true,
+        _ => false,
+    };
+    if rotated && !frontend_decoding {
         RoutingImageDimensionPolicy::ExifTransposed
     } else {
         RoutingImageDimensionPolicy::Encoded
@@ -1307,8 +1317,14 @@ fn resolve_routing_image_prompt_layout(
     kind: mm_routing::image::ImagePromptKind,
     expected_image_token_id: Option<TokenIdType>,
 ) -> Result<RoutingImagePromptLayout> {
-    if kind == mm_routing::image::ImagePromptKind::RepeatedPad {
-        return Ok(RoutingImagePromptLayout::RepeatedPad);
+    match kind {
+        mm_routing::image::ImagePromptKind::RepeatedPad => {
+            return Ok(RoutingImagePromptLayout::RepeatedPad);
+        }
+        mm_routing::image::ImagePromptKind::PlannerExpansion => {
+            return Ok(RoutingImagePromptLayout::PlannerExpansion);
+        }
+        _ => {}
     }
 
     let resolve_segmented_control = |label: &str, token: &str| -> Result<TokenIdType> {
@@ -1398,6 +1414,9 @@ fn append_mm_routing_replacement_with_fill(
     match layout {
         RoutingImagePromptLayout::RepeatedPad => {
             expanded.extend(std::iter::repeat_n(fill_token, num_image_tokens));
+        }
+        RoutingImagePromptLayout::PlannerExpansion => {
+            bail!("planner expansions are built on the tracked routing path")
         }
         RoutingImagePromptLayout::WrappedRepeatedPad {
             image_start,
@@ -1522,6 +1541,11 @@ fn apply_tracked_mm_replacements(
     let padded_len = expanded_prompt_len.div_ceil(block_size) * block_size;
     worker_tokens.resize(padded_len, 0);
     routing_tokens.resize(padded_len, 0);
+    // The worker gives each image run of a block the next object's hash, so an
+    // image split into several runs (row breaks) can take a later image's hash
+    // in a shared block. Those blocks hash as the worker normalizes them.
+    let mirror_image_runs = video_token_id.is_none()
+        && (replacements.iter()).any(|replacement| replacement.mirror_worker_runs);
 
     let mut block_mm_infos = vec![None; padded_len / block_size];
     for (block_index, block_start) in (0..padded_len).step_by(block_size).enumerate() {
@@ -1551,6 +1575,7 @@ fn apply_tracked_mm_replacements(
             None
         };
         match normalized {
+            Some(normalized) if mirror_image_runs => routing_block.copy_from_slice(&normalized),
             Some(normalized) => {
                 anyhow::ensure!(
                     normalized == routing_block,
@@ -5137,9 +5162,11 @@ impl OpenAIPreprocessor {
             );
             return None;
         }
-        let (mut expanded, expanded_prompt_len, block_mm_infos) = if entries
+        let has_video = entries
             .iter()
-            .all(|entry| matches!(entry, MmRoutingEntry::Image { .. }))
+            .any(|entry| matches!(entry, MmRoutingEntry::Video { .. }));
+        let (mut expanded, expanded_prompt_len, block_mm_infos) = if !has_video
+            && self.routing_image_prompt_layout != Some(RoutingImagePromptLayout::PlannerExpansion)
         {
             let counter = self
                 .image_token_counter
@@ -5252,7 +5279,7 @@ impl OpenAIPreprocessor {
                 } => *event_video_token_id,
                 MmRoutingEntry::Image { .. } => None,
             });
-            if video_token_id.is_none() && entries.len() != 1 {
+            if has_video && video_token_id.is_none() && entries.len() != 1 {
                 tracing::debug!(
                     target: "mm_routing",
                     "shared image/video placeholders support one video-only object; skipping exact routing for this media layout"
@@ -5294,23 +5321,39 @@ impl OpenAIPreprocessor {
                             .expect("image prompt layout requirement checked above");
                         let image_token_id =
                             image_token_id.expect("image token requirement checked above");
-                        let result = append_mm_routing_replacement(
-                            &mut routing_tokens,
-                            self.tokenizer.as_ref(),
-                            layout,
-                            image,
-                            token_count,
-                        )
-                        .and_then(|()| {
-                            append_mm_routing_replacement_with_fill(
-                                &mut worker_tokens,
+                        let planner = layout == RoutingImagePromptLayout::PlannerExpansion;
+                        let result = if planner {
+                            counter
+                                .expand_image(*width, *height)
+                                .map(|(tokens, features)| {
+                                    let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(
+                                        *mm_hash,
+                                    );
+                                    routing_tokens.clone_from(&tokens);
+                                    for range in features {
+                                        routing_tokens[range].fill(fill);
+                                    }
+                                    worker_tokens = tokens;
+                                })
+                        } else {
+                            append_mm_routing_replacement(
+                                &mut routing_tokens,
                                 self.tokenizer.as_ref(),
                                 layout,
                                 image,
                                 token_count,
-                                image_token_id,
                             )
-                        });
+                            .and_then(|()| {
+                                append_mm_routing_replacement_with_fill(
+                                    &mut worker_tokens,
+                                    self.tokenizer.as_ref(),
+                                    layout,
+                                    image,
+                                    token_count,
+                                    image_token_id,
+                                )
+                            })
+                        };
                         if let Err(error) = result {
                             tracing::warn!(
                                 target: "mm_routing",
@@ -5325,6 +5368,7 @@ impl OpenAIPreprocessor {
                             target_tokens: vec![image_token_id],
                             worker_tokens,
                             routing_tokens,
+                            mirror_worker_runs: planner,
                         }
                     }
                     MmRoutingEntry::Video {
@@ -5350,6 +5394,7 @@ impl OpenAIPreprocessor {
                                     }
                                 })
                                 .collect(),
+                            mirror_worker_runs: false,
                         }
                     }
                 };
@@ -14904,6 +14949,79 @@ mod tests {
     }
 
     #[cfg(feature = "mm-routing")]
+    #[test]
+    fn row_break_images_hash_like_worker_kv_events() {
+        use dynamo_kv_events::zmq_wire::{StoredBlockOptions, create_stored_block_from_parts};
+        use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+
+        let model_dir = mm_routing::dmm::tests::nemotron_shortcut_model_dir();
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "nemotron-shortcut",
+            Some("nemotron4"),
+            model_dir.path(),
+        )
+        .unwrap();
+        let mut preprocessor = super::extra_args_media_copy_tests::test_preprocessor();
+        preprocessor.image_token_counter = Some(counter);
+        preprocessor.routing_image_token_id = Some(18);
+        preprocessor.routing_image_prompt_layout = Some(
+            resolve_routing_image_prompt_layout(
+                preprocessor.tokenizer.as_ref(),
+                mm_routing::image::ImagePromptKind::PlannerExpansion,
+                Some(18),
+            )
+            .unwrap(),
+        );
+        preprocessor.kv_cache_block_size = 16;
+        // Two 100x60 images: 3 rows of 4 image ids, closed by 20, 20 and 19.
+        let entries = [41, 42].map(|mm_hash| MmRoutingEntry::Image {
+            mm_hash,
+            width: 100,
+            height: 60,
+        });
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 18, 18, 9];
+        let routing = preprocessor
+            .build_mm_exact_routing_info(&entries, &prompt, None)
+            .expect("row-break images route exactly");
+        assert_eq!(routing.expanded_prompt_len, 8 + 2 * 15 + 1);
+
+        // The worker's prompt and, per block, the images vLLM reports in it.
+        // Block 1 holds two runs of image 41 and two of image 42.
+        let image = [[18; 4].as_slice(), &[20], &[18; 4], &[20], &[18; 4], &[19]].concat();
+        let worker_tokens = [&prompt[..8], &image, &image, &[9]].concat();
+        let router_hashes = compute_block_hash_for_seq(
+            &routing.routing_token_ids,
+            16,
+            BlockHashOptions {
+                block_mm_infos: Some(&routing.block_mm_infos),
+                ..Default::default()
+            },
+        );
+        for (block, objects) in [[41].as_slice(), &[41, 42]].into_iter().enumerate() {
+            let info = BlockExtraInfo {
+                mm_objects: (objects.iter())
+                    .map(|&mm_hash| BlockMmObjectInfo {
+                        mm_hash,
+                        offsets: Vec::new(),
+                    })
+                    .collect(),
+            };
+            let stored = create_stored_block_from_parts(
+                16,
+                0,
+                &worker_tokens[block * 16..(block + 1) * 16],
+                StoredBlockOptions {
+                    mm_extra_info: Some(info),
+                    image_token_id: Some(18),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(router_hashes[block], stored.tokens_hash, "block {block}");
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
     #[tokio::test]
     async fn nemotron_exact_routing_uses_vllm_dummy_text_budget() {
         let model_dir = tempfile::tempdir().unwrap();
@@ -21331,7 +21449,7 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exif_dimension_policy_is_limited_to_kimi_k3_vllm_url_passthrough() {
+    fn exif_dimension_policy_follows_the_worker_image_loader() {
         use dynamo_model_card::local_model::runtime_config::{
             ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
@@ -21373,6 +21491,18 @@ mod tests {
                 false,
                 Some(RoutingImagePromptLayout::RepeatedPad),
             ),
+            RoutingImageDimensionPolicy::Encoded
+        );
+        // Planner layouts rotate on every runtime; decoded images carry their own size.
+        let planner = Some(RoutingImagePromptLayout::PlannerExpansion);
+        for config in [&ModelRuntimeConfig::default(), &sglang_config] {
+            assert_eq!(
+                routing_image_dimension_policy(config, false, planner),
+                RoutingImageDimensionPolicy::ExifTransposed
+            );
+        }
+        assert_eq!(
+            routing_image_dimension_policy(&runtime_config, true, planner),
             RoutingImageDimensionPolicy::Encoded
         );
     }
@@ -21530,6 +21660,7 @@ mod tests {
             target_tokens: vec![9],
             worker_tokens: vec![3, 4, 5, 6, video_token_id, video_token_id],
             routing_tokens: vec![3, 4, 5, 6, video_pad, video_pad],
+            mirror_worker_runs: false,
         };
 
         let (tokens, prompt_len, infos) = apply_tracked_mm_replacements(
@@ -21563,6 +21694,7 @@ mod tests {
             target_tokens: vec![9],
             worker_tokens: vec![3, 4, 5, 6, video_token_id, video_token_id],
             routing_tokens: vec![3, 4, 5, 6, video_pad, video_pad],
+            mirror_worker_runs: false,
         };
 
         let (tokens, prompt_len, infos) = apply_tracked_mm_replacements(
@@ -21591,6 +21723,7 @@ mod tests {
             target_tokens: vec![9],
             worker_tokens: vec![video_token_id, video_token_id],
             routing_tokens: vec![1, 2],
+            mirror_worker_runs: false,
         };
 
         let error = apply_tracked_mm_replacements(
@@ -21630,6 +21763,7 @@ mod tests {
                     pad_value_for_mm_hash(image_hash),
                     7,
                 ],
+                mirror_worker_runs: false,
             },
             TrackedMmRoutingReplacement {
                 mm_hash: video_hash,
@@ -21641,6 +21775,7 @@ mod tests {
                     pad_value_for_mm_hash(video_hash),
                     9,
                 ],
+                mirror_worker_runs: false,
             },
         ];
 
@@ -21696,12 +21831,14 @@ mod tests {
                 target_tokens: vec![image_token_id],
                 worker_tokens: vec![image_token_id; 14],
                 routing_tokens: vec![image_pad; 14],
+                mirror_worker_runs: false,
             },
             TrackedMmRoutingReplacement {
                 mm_hash: video_hash,
                 target_tokens: vec![video_token_id],
                 worker_tokens: vec![7, 8, video_token_id, video_token_id],
                 routing_tokens: vec![7, 8, video_pad, video_pad],
+                mirror_worker_runs: false,
             },
         ];
 
@@ -21738,6 +21875,7 @@ mod tests {
                 pad_value_for_mm_hash(mm_hash),
                 pad_value_for_mm_hash(mm_hash),
             ],
+            mirror_worker_runs: false,
         };
         let replacements = [
             replacement(41, image_token_id),
@@ -21783,6 +21921,7 @@ mod tests {
             target_tokens: vec![target],
             worker_tokens: vec![target],
             routing_tokens: vec![target],
+            mirror_worker_runs: false,
         };
         let replacements = [replacement(41, 10), replacement(42, 20)];
 
@@ -21815,6 +21954,7 @@ mod tests {
             target_tokens: vec![7],
             worker_tokens: vec![100, 19, 18, 18, 20, 101, 19, 18, 20],
             routing_tokens: vec![100, 19, pad, pad, 20, 101, 19, pad, 20],
+            mirror_worker_runs: false,
         };
 
         let (tokens, prompt_len, block_infos) = apply_tracked_mm_replacements(

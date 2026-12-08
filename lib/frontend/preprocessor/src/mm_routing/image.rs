@@ -14,6 +14,9 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 
 use dynamo_frontend_protocols::TokenIdType;
+
+/// An image's worker tokens and the ranges of its feature positions in them.
+pub(crate) type ExpandedImage = (Vec<TokenIdType>, Vec<std::ops::Range<usize>>);
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
 use super::{dmm, inkling2, nemotron};
@@ -28,6 +31,9 @@ pub enum ImagePromptKind {
     KimiK3,
     /// vLLM wraps each expanded image-token run in `<img>` and `</img>`.
     Nemotron,
+    /// The planner gives each image's expansion: placeholder runs with
+    /// literal ids between them, such as Pixtral-style row breaks.
+    PlannerExpansion,
 }
 
 /// Maps image dimensions to model-visible token counts using the model's HF
@@ -80,6 +86,12 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
     }
 
     fn routing_prompt_kind(&self) -> Option<ImagePromptKind>;
+
+    /// One image's worker tokens and the ranges of its feature positions, for
+    /// [`ImagePromptKind::PlannerExpansion`].
+    fn expand_image(&self, _width: u32, _height: u32) -> Result<ExpandedImage> {
+        Err(anyhow!("image processor has no planner expansion"))
+    }
 
     /// The chat-template image placeholder, when the planner's configuration
     /// owns it.
@@ -187,6 +199,12 @@ impl ImageRoutingProcessor {
 
     pub(crate) fn placeholder_token_id(&self) -> Option<TokenIdType> {
         self.processor.placeholder_token_id()
+    }
+
+    /// One image's worker tokens and feature ranges for
+    /// [`ImagePromptKind::PlannerExpansion`].
+    pub(crate) fn expand_image(&self, width: u32, height: u32) -> Result<ExpandedImage> {
+        self.processor.expand_image(width, height)
     }
 
     /// Tokenize the model-specific processor text used to derive a request-wide

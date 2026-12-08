@@ -9,13 +9,15 @@ use anyhow::{Context, Result, bail};
 use dynamo_multimodal::models::glm5_next::Glm5NextProcessor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
+use dynamo_multimodal::models::nemotron_shortcut::NemotronShortcutProcessor;
 use dynamo_multimodal::models::qwen_vl::QwenVlProcessor;
 use dynamo_multimodal::processor::{MediaMetadata, MmFamilyProcessor};
 use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::token_layout::apply_layout;
 
 use dynamo_frontend_protocols::TokenIdType;
 
-use super::image::{ImagePromptKind, ImageRoutingBackend};
+use super::image::{ExpandedImage, ImagePromptKind, ImageRoutingBackend};
 
 const QWEN_VL_MODEL_TYPES: &[&str] = &[
     "qwen2_vl",
@@ -29,12 +31,14 @@ const QWEN_VL_MODEL_TYPES: &[&str] = &[
 const KIMI_K3_MODEL_TYPES: &[&str] = &["kimi_k3", "kimi_k31"];
 const KIMI_K25_MODEL_TYPE: &str = "kimi_k25";
 const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
+const NEMOTRON_SHORTCUT_MODEL_TYPE: &str = "nemotron4";
 
 pub(super) fn supports_model_type(model_type: &str) -> bool {
     QWEN_VL_MODEL_TYPES.contains(&model_type)
         || KIMI_K3_MODEL_TYPES.contains(&model_type)
         || model_type == KIMI_K25_MODEL_TYPE
         || model_type == GLM5_NEXT_MODEL_TYPE
+        || model_type == NEMOTRON_SHORTCUT_MODEL_TYPE
 }
 
 enum Planner {
@@ -42,6 +46,7 @@ enum Planner {
     KimiK3(Box<KimiK3Processor>),
     KimiK25(Box<KimiK25Processor>),
     Glm5Next(Box<Glm5NextProcessor>),
+    NemotronShortcut(Box<NemotronShortcutProcessor>),
 }
 
 pub(super) struct DmmImageRoutingBackend {
@@ -88,6 +93,14 @@ impl DmmImageRoutingBackend {
                     video_id,
                 )
             }
+            ProcessorSpec::NemotronShortcut(spec) => {
+                let id = spec.image_token_id;
+                (
+                    Planner::NemotronShortcut(Box::new(NemotronShortcutProcessor::new(spec)?)),
+                    id,
+                    None,
+                )
+            }
             _ => bail!(
                 "mm-routing: config.json of model_type {model_type:?} resolves to a dynamo-multimodal family that routing does not plan"
             ),
@@ -114,6 +127,7 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
+            Planner::NemotronShortcut(processor) => processor.num_media_tokens(&image)?,
         })
     }
 
@@ -139,7 +153,31 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::QwenVl(_) | Planner::KimiK25(_) | Planner::Glm5Next(_) => {
                 ImagePromptKind::RepeatedPad
             }
+            // Row breaks split each image into one placeholder run per row.
+            Planner::NemotronShortcut(_) => ImagePromptKind::PlannerExpansion,
         })
+    }
+
+    fn expand_image(&self, width: u32, height: u32) -> Result<ExpandedImage> {
+        let Planner::NemotronShortcut(processor) = &self.planner else {
+            bail!("mm-routing: this planner has no expansion");
+        };
+        let placeholder = [self.image_token_id as i32];
+        let image = [MediaMetadata::Image { width, height }];
+        let layout = processor.layout_from_metadata(&placeholder, &image)?;
+        let (rows, cols) = processor.grid(width, height)?;
+        let features = rows as usize * cols as usize;
+        let expanded = apply_layout(&placeholder, &layout, &[features], usize::MAX)?;
+        Ok((
+            expanded
+                .input_ids
+                .iter()
+                .map(|&id| id as TokenIdType)
+                .collect(),
+            (expanded.feature_ranges.concat().into_iter())
+                .map(|range| range.start as usize..range.end as usize)
+                .collect(),
+        ))
     }
 
     fn placeholder_token_id(&self) -> Option<TokenIdType> {
@@ -554,6 +592,70 @@ pub(crate) mod tests {
                 .count_tokens(448, 448)
                 .unwrap(),
             64
+        );
+    }
+
+    /// Nemotron Shortcut: `processor_config.json` as shipped; `config.json` and
+    /// `tokenizer.json` trimmed to the keys the planner reads.
+    pub(crate) fn nemotron_shortcut_model_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let clip_mean = serde_json::json!([0.48145466, 0.4578275, 0.40821073]);
+        let clip_std = serde_json::json!([0.26862954, 0.26130258, 0.27577711]);
+        write_json(
+            dir.path(),
+            "config.json",
+            &serde_json::json!({
+                "model_type": "nemotron4", "image_token_id": 18, "spatial_merge_size": 2,
+                "vision_config": {"model_type": "pixtral", "patch_size": 14}
+            }),
+        );
+        write_json(
+            dir.path(),
+            "processor_config.json",
+            &serde_json::json!({
+                "processor_class": "Nemotron4Processor",
+                "image_token": "<nemo:img>",
+                "image_break_token": "<nemo:img_break>",
+                "image_end_token": "<nemo:/img>",
+                "patch_size": 14, "spatial_merge_size": 2, "video_temporal_patch_size": 2,
+                "image_processor": {
+                    "image_processor_type": "Nemotron4ImageProcessor",
+                    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                    "do_resize": true, "resample": 4, "rescale_factor": 0.00392156862745098,
+                    "image_mean": clip_mean, "image_std": clip_std,
+                    "patch_size": {"height": 28, "width": 28},
+                    "size": {"longest_edge": 2048}
+                }
+            }),
+        );
+        write_json(
+            dir.path(),
+            "tokenizer.json",
+            &serde_json::json!({
+                "added_tokens": [
+                    {"id": 18, "content": "<nemo:img>"},
+                    {"id": 19, "content": "<nemo:/img>"},
+                    {"id": 20, "content": "<nemo:img_break>"}
+                ],
+                "model": {"type": "BPE"}
+            }),
+        );
+        dir
+    }
+
+    #[test]
+    fn nemotron_shortcut_plans_row_break_images() {
+        let dir = nemotron_shortcut_model_dir();
+        let processor = counter("nemotron4", dir.path());
+        // 100x60 rounds up to 112x84: 3 rows of 4, each closed by a break or the end.
+        assert_eq!(processor.count_tokens(100, 60).unwrap(), 15);
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::PlannerExpansion)
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id("custom-checkpoint", dir.path()),
+            Some(18)
         );
     }
 
