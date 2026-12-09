@@ -4163,7 +4163,6 @@ version = "1.9.0"
 dependencies = [
  "bytes",
  "dashmap",
- "fastrand",
  "parking_lot",
  "rmp-serde",
  "serde",
