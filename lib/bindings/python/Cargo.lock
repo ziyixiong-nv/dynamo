@@ -3296,6 +3296,7 @@ dependencies = [
  "blake3",
  "dashmap",
  "dynamo-router-protocol",
+ "dynamo-state-sync-core",
  "serde",
  "thiserror 2.0.18",
  "tokio",
