@@ -4159,6 +4159,7 @@ dependencies = [
 name = "dynamo-state-sync-core"
 version = "1.9.0"
 dependencies = [
+ "bytes",
  "dashmap",
  "fastrand",
  "parking_lot",
